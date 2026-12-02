@@ -1,0 +1,933 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index b4c05f3..fe5762b 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -78,6 +78,7 @@ dependencies {
+     implementation(libs.androidx.media3.exoplayer.hls)
+     implementation(libs.androidx.media3.session)
+     implementation(libs.androidx.media3.ui.compose.material3)
++    implementation(libs.amazon.ivs.player)
+ 
+     testImplementation(libs.junit)
+     androidTestImplementation(platform(libs.androidx.compose.bom))
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index 97e3b32..40f40a5 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -14,5 +14,6 @@
+     static kotlinx.serialization.KSerializer serializer(...);
+ }
+ 
+-
++-keep class com.amazonaws.ivs.player.** { *; }
++-dontwarn com.amazonaws.ivs.player.**
+ -dontwarn org.koin.**
+diff --git a/app/src/main/java/com/gallbladderz/openkick/core/player/PlayerManager.kt b/app/src/main/java/com/gallbladderz/openkick/core/player/PlayerManager.kt
+index 77e936a..1254ae0 100644
+--- a/app/src/main/java/com/gallbladderz/openkick/core/player/PlayerManager.kt
++++ b/app/src/main/java/com/gallbladderz/openkick/core/player/PlayerManager.kt
+@@ -3,12 +3,12 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-
+-
+ package com.gallbladderz.openkick.core.player
+ 
+-
+ import android.content.Context
++import android.net.Uri
++import android.util.Log
++import android.view.Surface
+ import androidx.media3.common.AudioAttributes
+ import androidx.media3.common.C
+ import androidx.media3.common.MediaItem
+@@ -18,19 +18,28 @@ import androidx.media3.common.TrackSelectionOverride
+ import androidx.media3.common.Tracks
+ import androidx.media3.common.util.UnstableApi
+ import androidx.media3.datasource.DataSource
++import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
++import androidx.media3.exoplayer.DefaultLoadControl
+ import androidx.media3.exoplayer.ExoPlayer
+ import androidx.media3.exoplayer.hls.HlsMediaSource
+ import androidx.media3.exoplayer.source.ProgressiveMediaSource
++import com.amazonaws.ivs.player.Cue
++import com.amazonaws.ivs.player.Player as IvsPlayer
++import com.amazonaws.ivs.player.PlayerException
++import com.amazonaws.ivs.player.Quality as IvsQuality
+ import com.gallbladderz.openkick.R
++import com.gallbladderz.openkick.core.network.KickApiConstants
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.update
++import kotlin.math.roundToInt
+ 
+ data class VideoQuality(
+     val name: String,
+     val trackGroup: TrackGroup?,
+     val trackIndex: Int?,
+-    val isAudioOnly: Boolean = false
++    val isAudioOnly: Boolean = false,
++    val ivsQuality: IvsQuality? = null
+ )
+ 
+ @UnstableApi
+@@ -44,11 +53,21 @@ class PlayerManager(
+     var player: ExoPlayer? = null
+         private set
+ 
++    var ivsPlayer: IvsPlayer? = null
++        private set
++
++    private val _isUsingIvs = MutableStateFlow(false)
++    val isUsingIvs = _isUsingIvs.asStateFlow()
++
++    private val _ivsVideoAspectRatio = MutableStateFlow(16f / 9f)
++    val ivsVideoAspectRatio = _ivsVideoAspectRatio.asStateFlow()
++
+     private val _isPlaying = MutableStateFlow(false)
+     val isPlaying = _isPlaying.asStateFlow()
+ 
+     private val _playbackState = MutableStateFlow(Player.STATE_IDLE)
+     val playbackState = _playbackState.asStateFlow()
++
+     private val _playWhenReady = MutableStateFlow(false)
+     val playWhenReady = _playWhenReady.asStateFlow()
+ 
+@@ -58,29 +77,136 @@ class PlayerManager(
+     private val _selectedQuality = MutableStateFlow<VideoQuality?>(null)
+     val selectedQuality = _selectedQuality.asStateFlow()
+ 
+-    private val playerListener = object : Player.Listener {
++    private var activeSurface: Surface? = null
++    private var currentLiveUrl: String? = null
++    private var currentTitle: String = ""
++    private var currentStreamerName: String = ""
++    private var currentAvatarUrl: String = ""
++    private var isIvsAudioOnly = false
++    private var isExplicitlyPausedByUser = false
++
++    private val exoPlayerListener = object : Player.Listener {
+         override fun onIsPlayingChanged(isPlaying: Boolean) {
+-            _isPlaying.update { isPlaying }
++            if (!_isUsingIvs.value) {
++                _isPlaying.update { isPlaying }
++            }
+         }
+ 
+         override fun onPlaybackStateChanged(state: Int) {
+-            _playbackState.update { state }
++            if (!_isUsingIvs.value) {
++                _playbackState.update { state }
++            }
+         }
+ 
+         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+-            _playWhenReady.update { playWhenReady }
++            if (!_isUsingIvs.value) {
++                _playWhenReady.update { playWhenReady }
++            }
+         }
+ 
+         override fun onTracksChanged(tracks: Tracks) {
+-            _availableQualities.value = tracks.toVideoQualityOptions(appContext)
++            if (!_isUsingIvs.value) {
++                _availableQualities.value = tracks.toVideoQualityOptions(appContext)
++            }
+         }
+     }
+ 
+-    private var isExplicitlyPausedByUser = false
++    private val ivsPlayerListener = object : IvsPlayer.Listener() {
++        override fun onCue(cue: Cue) = Unit
++
++        override fun onDurationChanged(duration: Long) = Unit
++
++        override fun onStateChanged(state: IvsPlayer.State) {
++            if (!_isUsingIvs.value) return
++            when (state) {
++                IvsPlayer.State.IDLE -> {
++                    _playbackState.update { Player.STATE_IDLE }
++                    _isPlaying.update { false }
++                }
++                IvsPlayer.State.BUFFERING -> {
++                    _playbackState.update { Player.STATE_BUFFERING }
++                    _isPlaying.update { false }
++                }
++                IvsPlayer.State.READY -> {
++                    _playbackState.update { Player.STATE_READY }
++                    refreshIvsQualities()
++                    if (!isExplicitlyPausedByUser) {
++                        ivsPlayer?.play()
++                        _playWhenReady.update { true }
++                    }
++                }
++                IvsPlayer.State.PLAYING -> {
++                    _playbackState.update { Player.STATE_READY }
++                    _isPlaying.update { true }
++                    _playWhenReady.update { true }
++                    refreshIvsQualities()
++                }
++                IvsPlayer.State.ENDED -> {
++                    _playbackState.update { Player.STATE_ENDED }
++                    _isPlaying.update { false }
++                }
++            }
++        }
++
++        override fun onError(exception: PlayerException) {
++            Log.e(TAG, "IVS playback error (${exception.code}): ${exception.errorMessage}", exception)
++            val fallbackUrl = currentLiveUrl
++            if (_isUsingIvs.value && !fallbackUrl.isNullOrBlank()) {
++                Log.w(TAG, "Falling back to low-latency ExoPlayer for $fallbackUrl")
++                playWithExoPlayer(
++                    videoUrl = fallbackUrl,
++                    title = currentTitle,
++                    streamerName = currentStreamerName,
++                    avatarUrl = currentAvatarUrl,
++                    isLive = true,
++                    startPositionMs = C.TIME_UNSET
++                )
++            }
++        }
++
++        override fun onRebuffering() {
++            if (_isUsingIvs.value) {
++                _playbackState.update { Player.STATE_BUFFERING }
++                _isPlaying.update { false }
++            }
++        }
++
++        override fun onSeekCompleted(position: Long) = Unit
++
++        override fun onVideoSizeChanged(width: Int, height: Int) {
++            if (width > 0 && height > 0) {
++                _ivsVideoAspectRatio.update { width.toFloat() / height.toFloat() }
++            }
++        }
++
++        override fun onQualityChanged(quality: IvsQuality) {
++            if (_isUsingIvs.value) {
++                refreshIvsQualities()
++            }
++        }
++    }
+ 
+     fun initializePlayer() {
+         if (player == null) {
++            val loadControl = DefaultLoadControl.Builder()
++                .setBufferDurationsMs(
++                    LOW_LATENCY_MIN_BUFFER_MS,
++                    LOW_LATENCY_MAX_BUFFER_MS,
++                    LOW_LATENCY_BUFFER_FOR_PLAYBACK_MS,
++                    LOW_LATENCY_BUFFER_FOR_REBUFFER_MS
++                )
++                .setPrioritizeTimeOverSizeThresholds(true)
++                .build()
++
++            val liveSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
++                .setFallbackMinPlaybackSpeed(0.97f)
++                .setFallbackMaxPlaybackSpeed(1.08f)
++                .setTargetLiveOffsetIncrementOnRebufferMs(500L)
++                .build()
++
+             player = ExoPlayer.Builder(appContext)
++                .setLoadControl(loadControl)
++                .setLivePlaybackSpeedControl(liveSpeedControl)
+                 .setAudioAttributes(
+                     AudioAttributes.Builder()
+                         .setUsage(C.USAGE_MEDIA)
+@@ -91,34 +217,120 @@ class PlayerManager(
+                 .setHandleAudioBecomingNoisy(true)
+                 .setWakeMode(C.WAKE_MODE_NETWORK)
+                 .build().apply {
+-                    addListener(playerListener)
++                    addListener(exoPlayerListener)
+                     if (!isExplicitlyPausedByUser) {
+                         playWhenReady = true
+                     }
+                 }
+         }
++
++        if (ivsPlayer == null) {
++            ivsPlayer = IvsPlayer.Factory.create(appContext).apply {
++                setLiveLowLatencyEnabled(true)
++                setRebufferToLive(true)
++                setInitialBufferDuration(IVS_INITIAL_BUFFER_MS)
++                setOrigin("https://kick.com")
++                setUserAgent(KickApiConstants.USER_AGENT)
++                setAutoQualityMode(true)
++                addListener(ivsPlayerListener)
++            }
++        }
+     }
+ 
+-    fun setQuality(quality: VideoQuality) {
+-        val currentPlayer = player ?: return
++    fun attachIvsSurface(surface: Surface?) {
++        activeSurface = surface
++        if (!isIvsAudioOnly) {
++            ivsPlayer?.setSurface(surface)
++        } else {
++            ivsPlayer?.setSurface(null)
++        }
++    }
++
++    private fun refreshIvsQualities() {
++        val currentIvs = ivsPlayer ?: return
++        val ivsQualities = currentIvs.qualities
++            .filter { it.height > 0 }
++            .sortedWith(
++                compareByDescending<IvsQuality> { it.height }
++                    .thenByDescending { it.framerate }
++                    .thenByDescending { it.bitrate }
++            )
++            .map { q ->
++                val label = buildString {
++                    append(q.height)
++                    append('p')
++                    val fps = q.framerate
++                    if (fps.isFinite() && fps > 0f) {
++                        val rounded = fps.roundToInt()
++                        if (rounded > 0) append(rounded)
++                    }
++                    if (q.bitrate >= 50_000) {
++                        append(' ')
++                        append(appContext.getString(R.string.quality_bitrate, q.bitrate / 1_000_000.0))
++                    }
++                }
++                VideoQuality(
++                    name = label,
++                    trackGroup = null,
++                    trackIndex = null,
++                    isAudioOnly = false,
++                    ivsQuality = q
++                )
++            }
++            .distinctBy { it.name }
+ 
++        val auto = VideoQuality(appContext.getString(R.string.auto_quality), null, null)
++        val audioOnly = VideoQuality(
++            appContext.getString(R.string.audio_only),
++            null,
++            null,
++            isAudioOnly = true
++        )
++        _availableQualities.value = listOf(auto) + ivsQualities + audioOnly
++    }
++
++    fun setQuality(quality: VideoQuality) {
+         _selectedQuality.update { quality }
+ 
++        if (_isUsingIvs.value) {
++            val currentIvs = ivsPlayer ?: return
++            if (quality.isAudioOnly) {
++                isIvsAudioOnly = true
++                currentIvs.setSurface(null)
++                val lowest = currentIvs.qualities.minByOrNull { it.bitrate }
++                if (lowest != null) {
++                    currentIvs.setAutoQualityMode(false)
++                    currentIvs.setQuality(lowest, false)
++                }
++            } else {
++                isIvsAudioOnly = false
++                currentIvs.setSurface(activeSurface)
++                val targetIvsQuality = quality.ivsQuality
++                if (targetIvsQuality == null) {
++                    currentIvs.setAutoQualityMode(true)
++                } else {
++                    currentIvs.setAutoQualityMode(false)
++                    currentIvs.setQuality(targetIvsQuality, false)
++                }
++            }
++            if (!isExplicitlyPausedByUser) {
++                currentIvs.play()
++                _playWhenReady.update { true }
++            }
++            return
++        }
++
++        val currentPlayer = player ?: return
+         val builder = currentPlayer.trackSelectionParameters.buildUpon()
+ 
+         if (quality.isAudioOnly) {
+-
+             builder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+             builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+         } else {
+-
+             builder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+-
+             if (quality.trackGroup == null || quality.trackIndex == null) {
+-
+                 builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+             } else {
+-
+                 builder.setOverrideForType(
+                     TrackSelectionOverride(
+                         quality.trackGroup,
+@@ -136,32 +348,59 @@ class PlayerManager(
+     }
+ 
+     fun setAudioOnly() {
+-        val currentPlayer = player ?: return
+         val audioOnly = VideoQuality(
+             appContext.getString(R.string.audio_only),
+             null,
+             null,
+             isAudioOnly = true
+         )
+-        _selectedQuality.update { audioOnly }
+-        currentPlayer.trackSelectionParameters = currentPlayer.trackSelectionParameters
+-            .buildUpon()
+-            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+-            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+-            .build()
++        setQuality(audioOnly)
+     }
+ 
+     fun seekToLiveEdge() {
+-        player?.seekToDefaultPosition()
++        if (_isUsingIvs.value) {
++            val url = currentLiveUrl
++            val currentIvs = ivsPlayer
++            if (currentIvs != null && !url.isNullOrBlank()) {
++                currentIvs.setLiveLowLatencyEnabled(true)
++                currentIvs.setRebufferToLive(true)
++                currentIvs.load(Uri.parse(url))
++                if (!isExplicitlyPausedByUser) {
++                    _playWhenReady.update { true }
++                }
++            }
++        } else {
++            player?.seekToDefaultPosition()
++        }
+     }
+ 
+-    fun replaceLivePlaybackSource(url: String, positionMs: Long = C.TIME_UNSET) {
++    fun replaceLivePlaybackSource(
++        url: String,
++        positionMs: Long = C.TIME_UNSET,
++        useIvs: Boolean = positionMs == C.TIME_UNSET
++    ) {
++        if (useIvs) {
++            currentLiveUrl = url
++            playWithIvs(url)
++            return
++        }
++
++        stopIvsPlayback()
++        _isUsingIvs.update { false }
++
+         val currentPlayer = player ?: return
+-        val item = currentPlayer.currentMediaItem ?: return
++        val baseItem = currentPlayer.currentMediaItem ?: MediaItem.Builder().setUri(url).build()
++        val updatedItem = baseItem.buildUpon()
++            .setUri(url)
++            .build()
+         val source = HlsMediaSource.Factory(dataSourceFactory)
+-            .createMediaSource(item.buildUpon().setUri(url).build())
++            .setAllowChunklessPreparation(true)
++            .createMediaSource(updatedItem)
+         currentPlayer.setMediaSource(source, positionMs)
+         currentPlayer.prepare()
++        if (!isExplicitlyPausedByUser) {
++            currentPlayer.playWhenReady = true
++        }
+     }
+ 
+     fun play(
+@@ -172,18 +411,88 @@ class PlayerManager(
+         isLive: Boolean = true,
+         startPositionMs: Long = C.TIME_UNSET
+     ) {
+-        val currentPlayer = player ?: return
++        initializePlayer()
+         isExplicitlyPausedByUser = false
++        isIvsAudioOnly = false
+         _selectedQuality.update { null }
+         _availableQualities.update { emptyList() }
+-        val mediaItem = MediaItem.Builder().setUri(videoUrl).setMediaMetadata(
+-            androidx.media3.common.MediaMetadata.Builder()
+-                .setTitle(title.ifBlank { appContext.getString(R.string.untitled) })
+-                .setArtist(streamerName).setArtworkUri(android.net.Uri.parse(avatarUrl))
+-                .build()
+-        ).build()
++        currentTitle = title
++        currentStreamerName = streamerName
++        currentAvatarUrl = avatarUrl
++
++        if (isLive && startPositionMs == C.TIME_UNSET) {
++            currentLiveUrl = videoUrl
++            playWithIvs(videoUrl)
++        } else {
++            playWithExoPlayer(
++                videoUrl = videoUrl,
++                title = title,
++                streamerName = streamerName,
++                avatarUrl = avatarUrl,
++                isLive = isLive,
++                startPositionMs = startPositionMs
++            )
++        }
++    }
++
++    private fun playWithIvs(videoUrl: String) {
++        val currentIvs = ivsPlayer ?: return
++        player?.pause()
++        player?.stop()
++        player?.clearMediaItems()
++
++        _isUsingIvs.update { true }
++        _playbackState.update { Player.STATE_BUFFERING }
++        _playWhenReady.update { !isExplicitlyPausedByUser }
++        _isPlaying.update { false }
++
++        currentIvs.setLiveLowLatencyEnabled(true)
++        currentIvs.setRebufferToLive(true)
++        currentIvs.setInitialBufferDuration(IVS_INITIAL_BUFFER_MS)
++        currentIvs.setAutoQualityMode(true)
++        currentIvs.setSurface(if (isIvsAudioOnly) null else activeSurface)
++        currentIvs.load(Uri.parse(videoUrl))
++    }
++
++    private fun playWithExoPlayer(
++        videoUrl: String,
++        title: String,
++        streamerName: String,
++        avatarUrl: String,
++        isLive: Boolean,
++        startPositionMs: Long
++    ) {
++        stopIvsPlayback()
++        _isUsingIvs.update { false }
++
++        val currentPlayer = player ?: return
++        val mediaItemBuilder = MediaItem.Builder()
++            .setUri(videoUrl)
++            .setMediaMetadata(
++                androidx.media3.common.MediaMetadata.Builder()
++                    .setTitle(title.ifBlank { appContext.getString(R.string.untitled) })
++                    .setArtist(streamerName)
++                    .setArtworkUri(Uri.parse(avatarUrl))
++                    .build()
++            )
++
++        if (isLive) {
++            mediaItemBuilder.setLiveConfiguration(
++                MediaItem.LiveConfiguration.Builder()
++                    .setTargetOffsetMs(1_500L)
++                    .setMinOffsetMs(500L)
++                    .setMaxOffsetMs(4_000L)
++                    .setMinPlaybackSpeed(0.97f)
++                    .setMaxPlaybackSpeed(1.08f)
++                    .build()
++            )
++        }
++
++        val mediaItem = mediaItemBuilder.build()
+         val mediaSource = if (isLive || videoUrl.contains(".m3u8", ignoreCase = true)) {
+-            HlsMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
++            HlsMediaSource.Factory(dataSourceFactory)
++                .setAllowChunklessPreparation(true)
++                .createMediaSource(mediaItem)
+         } else {
+             ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+         }
+@@ -194,25 +503,52 @@ class PlayerManager(
+         }
+     }
+ 
++    private fun stopIvsPlayback() {
++        ivsPlayer?.pause()
++        ivsPlayer?.setSurface(null)
++    }
++
+     fun pause() {
+         isExplicitlyPausedByUser = true
+-        player?.pause()
++        if (_isUsingIvs.value) {
++            ivsPlayer?.pause()
++            _playWhenReady.update { false }
++            _isPlaying.update { false }
++        } else {
++            player?.pause()
++        }
+     }
+ 
+     fun resume() {
+         isExplicitlyPausedByUser = false
+-        player?.play()
++        if (_isUsingIvs.value) {
++            ivsPlayer?.play()
++            _playWhenReady.update { true }
++        } else {
++            player?.play()
++        }
+     }
+ 
+     fun release() {
+         stop()
+-        player?.removeListener(playerListener)
++        player?.removeListener(exoPlayerListener)
+         player?.release()
+         player = null
++
++        ivsPlayer?.removeListener(ivsPlayerListener)
++        ivsPlayer?.setSurface(null)
++        ivsPlayer?.release()
++        ivsPlayer = null
++        activeSurface = null
+     }
+ 
+     fun stop() {
+         isExplicitlyPausedByUser = true
++        isIvsAudioOnly = false
++        currentLiveUrl = null
++        stopIvsPlayback()
++        _isUsingIvs.update { false }
++
+         player?.stop()
+         player?.clearMediaItems()
+         _isPlaying.update { false }
+@@ -221,4 +557,13 @@ class PlayerManager(
+         _availableQualities.update { emptyList() }
+         _selectedQuality.update { null }
+     }
++
++    companion object {
++        private const val TAG = "PlayerManager"
++        private const val IVS_INITIAL_BUFFER_MS = 1_000L
++        private const val LOW_LATENCY_MIN_BUFFER_MS = 2_000
++        private const val LOW_LATENCY_MAX_BUFFER_MS = 6_000
++        private const val LOW_LATENCY_BUFFER_FOR_PLAYBACK_MS = 500
++        private const val LOW_LATENCY_BUFFER_FOR_REBUFFER_MS = 1_000
++    }
+ }
+diff --git a/app/src/main/java/com/gallbladderz/openkick/features/player/LiveStreamPlayback.kt b/app/src/main/java/com/gallbladderz/openkick/features/player/LiveStreamPlayback.kt
+index 01d3b9f..36254bc 100644
+--- a/app/src/main/java/com/gallbladderz/openkick/features/player/LiveStreamPlayback.kt
++++ b/app/src/main/java/com/gallbladderz/openkick/features/player/LiveStreamPlayback.kt
+@@ -55,7 +55,7 @@ internal class LiveStreamPlayback(
+     }
+ 
+     fun resume() {
+-        if (_state.value.mode == LivePlaybackMode.LIVE && manager.player?.playWhenReady == false) {
++        if (_state.value.mode == LivePlaybackMode.LIVE && !manager.playWhenReady.value) {
+             manager.seekToLiveEdge()
+         }
+         manager.resume()
+@@ -111,17 +111,17 @@ internal class LiveStreamPlayback(
+             }
+ 
+             if (currentArchive == null) {
+-                if (!player.isCurrentMediaItemSeekable) return
++                if (manager.isUsingIvs.value || !player.isCurrentMediaItemSeekable) return
+                 mode = LivePlaybackMode.LIVE_WINDOW
+                 player.seekTo(position)
+                 return
+             }
+ 
+-            if (mode != LivePlaybackMode.ARCHIVE && seekInLiveWindow(currentArchive, position)) return
++            if (!manager.isUsingIvs.value && mode != LivePlaybackMode.ARCHIVE && seekInLiveWindow(currentArchive, position)) return
+ 
+             continuation?.cancel()
+             lastArchiveEndMs = null
+-            if (mode == LivePlaybackMode.ARCHIVE && player.duration > position) {
++            if (mode == LivePlaybackMode.ARCHIVE && !manager.isUsingIvs.value && player.duration > position) {
+                 player.seekTo(position)
+             } else {
+                 openArchive(currentArchive, position)
+@@ -135,11 +135,11 @@ internal class LiveStreamPlayback(
+         private fun switchToLive(resume: Boolean = false) {
+             continuation?.cancel()
+             openingArchiveAtMs = null
+-            if (mode == LivePlaybackMode.ARCHIVE) {
++            if (mode == LivePlaybackMode.ARCHIVE || !manager.isUsingIvs.value) {
+                 continuation = scope.launch {
+                     liveUrl = repository.refreshLivePlaybackUrl(streamerName, stream.streamId) ?: liveUrl
+                     mode = LivePlaybackMode.LIVE
+-                    manager.replaceLivePlaybackSource(liveUrl)
++                    manager.replaceLivePlaybackSource(liveUrl, positionMs = C.TIME_UNSET, useIvs = true)
+                     if (resume) manager.resume()
+                 }
+             } else {
+@@ -168,7 +168,7 @@ internal class LiveStreamPlayback(
+         private fun openArchive(archive: LiveStreamArchive, positionMs: Long) {
+             mode = LivePlaybackMode.ARCHIVE
+             openingArchiveAtMs = positionMs
+-            manager.replaceLivePlaybackSource(archive.url, positionMs)
++            manager.replaceLivePlaybackSource(archive.url, positionMs, useIvs = false)
+         }
+ 
+         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+@@ -190,7 +190,9 @@ internal class LiveStreamPlayback(
+             } else if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                 mode = LivePlaybackMode.LIVE
+                 manager.seekToLiveEdge()
+-                player.prepare()
++                if (!manager.isUsingIvs.value) {
++                    player.prepare()
++                }
+             }
+         }
+ 
+diff --git a/app/src/main/java/com/gallbladderz/openkick/features/player/PlayerScreen.kt b/app/src/main/java/com/gallbladderz/openkick/features/player/PlayerScreen.kt
+index e674b59..e13168b 100644
+--- a/app/src/main/java/com/gallbladderz/openkick/features/player/PlayerScreen.kt
++++ b/app/src/main/java/com/gallbladderz/openkick/features/player/PlayerScreen.kt
+@@ -19,6 +19,7 @@ import android.content.pm.ActivityInfo
+ import android.content.res.Configuration
+ import android.graphics.drawable.Icon
+ import android.os.Build
++import android.view.Surface
+ import androidx.activity.compose.BackHandler
+ import androidx.compose.animation.AnimatedVisibility
+ import androidx.compose.animation.expandVertically
+@@ -120,6 +121,8 @@ fun PlayerRoute(
+ 
+     val playWhenReady by viewModel.playerManager.playWhenReady.collectAsStateWithLifecycle()
+     val playbackState by viewModel.playerManager.playbackState.collectAsStateWithLifecycle()
++    val isUsingIvs by viewModel.playerManager.isUsingIvs.collectAsStateWithLifecycle()
++    val ivsVideoAspectRatio by viewModel.playerManager.ivsVideoAspectRatio.collectAsStateWithLifecycle()
+     val livePlaybackState by viewModel.livePlaybackState.collectAsStateWithLifecycle()
+     val availableQualities by viewModel.availableQualities.collectAsStateWithLifecycle()
+     val selectedQuality by viewModel.selectedQuality.collectAsStateWithLifecycle()
+@@ -172,6 +175,9 @@ fun PlayerRoute(
+             availableQualities = availableQualities,
+             selectedQuality = selectedQuality,
+             player = viewModel.playerManager.player,
++            isUsingIvs = isUsingIvs,
++            ivsVideoAspectRatio = ivsVideoAspectRatio,
++            onAttachIvsSurface = viewModel.playerManager::attachIvsSurface,
+             onLoadStreamInfo = { viewModel.loadStreamInfo(it) },
+             onLoadChannelLinks = { viewModel.loadChannelLinks(it) },
+             onPlayerManagerInitialize = { viewModel.playerManager.initializePlayer() },
+@@ -223,6 +229,9 @@ fun PlayerScreen(
+     availableQualities: List<VideoQuality>,
+     selectedQuality: VideoQuality?,
+     player: Player?,
++    isUsingIvs: Boolean = false,
++    ivsVideoAspectRatio: Float = 16f / 9f,
++    onAttachIvsSurface: (Surface?) -> Unit = {},
+     onLoadStreamInfo: (String) -> Unit,
+     onLoadChannelLinks: (String) -> Unit,
+     onPlayerManagerInitialize: () -> Unit,
+@@ -472,6 +481,9 @@ fun PlayerScreen(
+                     streamerName = streamerName,
+                     uiState = uiState,
+                     player = player,
++                    isUsingIvs = isUsingIvs,
++                    ivsVideoAspectRatio = ivsVideoAspectRatio,
++                    onAttachIvsSurface = onAttachIvsSurface,
+                     fraction = fraction,
+                     isInPipMode = isInPipMode,
+                     isFullscreen = isFullscreen,
+diff --git a/app/src/main/java/com/gallbladderz/openkick/features/player/components/KickStreamPlayer.kt b/app/src/main/java/com/gallbladderz/openkick/features/player/components/KickStreamPlayer.kt
+index 9203066..d91bb8e 100644
+--- a/app/src/main/java/com/gallbladderz/openkick/features/player/components/KickStreamPlayer.kt
++++ b/app/src/main/java/com/gallbladderz/openkick/features/player/components/KickStreamPlayer.kt
+@@ -3,14 +3,20 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-
+-
+ package com.gallbladderz.openkick.features.player.components
+ 
+-
+ import android.view.LayoutInflater
++import android.view.Surface
++import android.view.SurfaceHolder
++import android.view.SurfaceView
++import androidx.compose.foundation.background
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.aspectRatio
++import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.runtime.Composable
++import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.viewinterop.AndroidView
+ import androidx.media3.common.Player
+ import androidx.media3.ui.PlayerView
+@@ -38,3 +44,53 @@ fun KickStreamPlayer(player: Player, modifier: Modifier = Modifier) {
+     )
+ }
+ 
++@Composable
++fun KickIvsStreamPlayer(
++    aspectRatio: Float,
++    onAttachSurface: (Surface?) -> Unit,
++    modifier: Modifier = Modifier
++) {
++    val safeAspectRatio = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 16f / 9f
++    Box(
++        modifier = modifier.background(Color.Black),
++        contentAlignment = Alignment.Center
++    ) {
++        AndroidView(
++            factory = { context ->
++                SurfaceView(context).apply {
++                    keepScreenOn = true
++                    holder.addCallback(object : SurfaceHolder.Callback {
++                        override fun surfaceCreated(holder: SurfaceHolder) {
++                            onAttachSurface(holder.surface)
++                        }
++
++                        override fun surfaceChanged(
++                            holder: SurfaceHolder,
++                            format: Int,
++                            width: Int,
++                            height: Int
++                        ) {
++                            onAttachSurface(holder.surface)
++                        }
++
++                        override fun surfaceDestroyed(holder: SurfaceHolder) {
++                            onAttachSurface(null)
++                        }
++                    })
++                }
++            },
++            update = { view ->
++                val surface = view.holder.surface
++                if (surface != null && surface.isValid) {
++                    onAttachSurface(surface)
++                }
++            },
++            onRelease = {
++                onAttachSurface(null)
++            },
++            modifier = Modifier
++                .fillMaxSize()
++                .aspectRatio(safeAspectRatio, matchHeightConstraintsFirst = false)
++        )
++    }
++}
+diff --git a/app/src/main/java/com/gallbladderz/openkick/features/player/components/PlayerContent.kt b/app/src/main/java/com/gallbladderz/openkick/features/player/components/PlayerContent.kt
+index 4bcd87e..836efae 100644
+--- a/app/src/main/java/com/gallbladderz/openkick/features/player/components/PlayerContent.kt
++++ b/app/src/main/java/com/gallbladderz/openkick/features/player/components/PlayerContent.kt
+@@ -3,11 +3,9 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-
+-
+ package com.gallbladderz.openkick.features.player.components
+ 
+-
++import android.view.Surface
+ import androidx.compose.animation.AnimatedVisibility
+ import androidx.compose.animation.expandHorizontally
+ import androidx.compose.animation.shrinkHorizontally
+@@ -23,9 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
+ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.height
+-import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.layout.width
+-import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.material3.CircularProgressIndicator
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Text
+@@ -48,25 +44,28 @@ import androidx.media3.common.Player
+ import com.gallbladderz.openkick.core.datastore.ChatSettings
+ import com.gallbladderz.openkick.core.domain.chat.ChatEmoteSet
+ import com.gallbladderz.openkick.core.domain.chat.ChatMessage
+-import com.gallbladderz.openkick.core.domain.chat.PinnedChatMessage
+ import com.gallbladderz.openkick.core.domain.chat.ChatMode
++import com.gallbladderz.openkick.core.domain.chat.PinnedChatMessage
+ import com.gallbladderz.openkick.core.player.PlayerExpandedState
++import com.gallbladderz.openkick.features.player.ChatSendState
+ import com.gallbladderz.openkick.features.player.MiniPlayerHeight
+ import com.gallbladderz.openkick.features.player.MiniPlayerWidth
+-import com.gallbladderz.openkick.features.player.ChatSendState
+ import com.gallbladderz.openkick.features.player.PlayerUiState
+-import com.gallbladderz.openkick.features.player.models.LivePlaybackState
+-import kotlinx.coroutines.CoroutineScope
+-import kotlinx.coroutines.launch
+ import com.gallbladderz.openkick.features.player.components.chat.ChatList
+ import com.gallbladderz.openkick.features.player.components.controls.PlayerControlsOverlay
+ import com.gallbladderz.openkick.features.player.components.controls.PlayerGestureArea
++import com.gallbladderz.openkick.features.player.models.LivePlaybackState
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.launch
+ 
+ @Composable
+ fun PlayerContent(
+     streamerName: String,
+     uiState: PlayerUiState,
+     player: Player?,
++    isUsingIvs: Boolean = false,
++    ivsVideoAspectRatio: Float = 16f / 9f,
++    onAttachIvsSurface: (Surface?) -> Unit = {},
+     fraction: Float,
+     isInPipMode: Boolean,
+     isFullscreen: Boolean,
+@@ -178,22 +177,30 @@ fun PlayerContent(
+                     }
+ 
+                     is PlayerUiState.Playing -> {
+-                        if (player != null) {
++                        val videoModifier = Modifier
++                            .fillMaxSize()
++                            .onGloballyPositioned { coords ->
++                                val bounds = coords.boundsInWindow()
++                                onUpdateVideoBounds(
++                                    android.graphics.Rect(
++                                        bounds.left.toInt(),
++                                        bounds.top.toInt(),
++                                        bounds.right.toInt(),
++                                        bounds.bottom.toInt()
++                                    )
++                                )
++                            }
++
++                        if (isUsingIvs) {
++                            KickIvsStreamPlayer(
++                                aspectRatio = ivsVideoAspectRatio,
++                                onAttachSurface = onAttachIvsSurface,
++                                modifier = videoModifier
++                            )
++                        } else if (player != null) {
+                             KickStreamPlayer(
+                                 player = player,
+-                                modifier = Modifier
+-                                    .fillMaxSize()
+-                                    .onGloballyPositioned { coords ->
+-                                        val bounds = coords.boundsInWindow()
+-                                        onUpdateVideoBounds(
+-                                            android.graphics.Rect(
+-                                                bounds.left.toInt(),
+-                                                bounds.top.toInt(),
+-                                                bounds.right.toInt(),
+-                                                bounds.bottom.toInt()
+-                                            )
+-                                        )
+-                                    }
++                                modifier = videoModifier
+                             )
+                         } else {
+                             Box(
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 5ee40bf..39a6202 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -17,6 +17,7 @@ datastore = "1.0.0"
+ securityCrypto = "1.1.0-alpha06"
+ coil = "2.6.0"
+ media3 = "1.11.0"
++ivsPlayer = "1.59.0"
+ workRuntimeKtx = "2.9.0"
+ kotlinxSerializationJson = "1.6.3"
+ materialIconsExtended = "1.6.1"
+@@ -59,6 +60,7 @@ androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.re
+ androidx-media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
+ androidx-media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
+ androidx-media3-ui-compose-material3 = { group = "androidx.media3", name = "media3-ui-compose-material3", version.ref = "media3" }
++amazon-ivs-player = { group = "com.amazonaws", name = "ivs-player", version.ref = "ivsPlayer" }
+ androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntimeKtx" }
+ koin-androidx-workmanager = { group = "io.insert-koin", name = "koin-androidx-workmanager", version.ref = "koin" }
+ lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycleRuntimeKtx" }
